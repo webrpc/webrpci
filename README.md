@@ -1,7 +1,7 @@
 webrpci
 =======
 
-interacive tui webrpc client for your service
+interactive tui webrpc client for your service
 
 
 ## Usage
