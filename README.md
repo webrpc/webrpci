@@ -1,6 +1,9 @@
 webrpci
 =======
 
+interacive tui webrpc client for your service
+
+
 ## Usage
 
 `go run github.com/webrpc/webrpci -s ./proto/api.gen.json -u http://localhost:3333`
