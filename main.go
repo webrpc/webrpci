@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +19,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/pflag"
+	"github.com/webrpc/webrpc/schema"
+	"github.com/webrpc/webrpc/schema/ridl"
 )
 
 // ---------------------------------------------------------------------------
@@ -1209,35 +1213,158 @@ func copyMap(m map[string]string) map[string]string {
 // Main
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// RIDL overlay FS: patches imported .ridl files that define services but lack
+// a "version" declaration (which the webrpc parser requires). We inject a
+// placeholder version so the per-import validation passes, then the root
+// file's real version takes precedence in the merged schema.
+// ---------------------------------------------------------------------------
+
+var (
+	reVersion = regexp.MustCompile(`(?m)^\s*version\s*=`)
+	reService = regexp.MustCompile(`(?m)^service\s+`)
+	reWebrpc  = regexp.MustCompile(`(?m)^(\s*webrpc\s*=\s*.+)$`)
+)
+
+// patchRIDLSource injects "version = v0.0.0" after the "webrpc = v1" line
+// if the file defines at least one service but has no version declaration.
+func patchRIDLSource(src []byte) []byte {
+	if reVersion.Match(src) || !reService.Match(src) {
+		return src // already has version, or no services — nothing to patch
+	}
+	// Insert version = v0.0.0 after the webrpc line
+	return reWebrpc.ReplaceAll(src, []byte("${1}\nversion = v0.0.0"))
+}
+
+// overlayFS wraps a base fs.FS and patches .ridl files on read.
+type overlayFS struct {
+	base fs.FS
+}
+
+func (o overlayFS) Open(name string) (fs.File, error) {
+	f, err := o.base.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasSuffix(name, ".ridl") {
+		return f, nil
+	}
+	// Read the full file, patch if needed, return an in-memory file
+	data, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		return nil, err
+	}
+	patched := patchRIDLSource(data)
+
+	info, err := fs.Stat(o.base, name)
+	if err != nil {
+		return nil, err
+	}
+	return &memFile{Reader: bytes.NewReader(patched), info: info, size: int64(len(patched))}, nil
+}
+
+type memFile struct {
+	*bytes.Reader
+	info fs.FileInfo
+	size int64
+}
+
+func (m *memFile) Stat() (fs.FileInfo, error) { return m.info, nil }
+func (m *memFile) Close() error               { return nil }
+
+func loadSchema(filePath string) (Schema, error) {
+	absPath, err := filepath.Abs(filePath)
+	if err != nil {
+		return Schema{}, fmt.Errorf("invalid path %q: %w", filePath, err)
+	}
+
+	ext := filepath.Ext(absPath)
+	var jsonBytes []byte
+
+	switch ext {
+	case ".ridl":
+		root := "/"
+		if vol := filepath.VolumeName(absPath); vol != "" {
+			root = vol + "/"
+		}
+		relPath := filepath.ToSlash(absPath[len(root):])
+
+		baseFS := os.DirFS(root)
+		patched := overlayFS{base: baseFS}
+
+		parsed, err := ridl.NewParser(patched, root, relPath).Parse()
+		if err != nil {
+			return Schema{}, fmt.Errorf("parsing RIDL schema: %w", err)
+		}
+		jsonStr, err := parsed.ToJSON()
+		if err != nil {
+			return Schema{}, fmt.Errorf("converting schema to JSON: %w", err)
+		}
+		jsonBytes = []byte(jsonStr)
+
+	case ".json":
+		data, err := os.ReadFile(absPath)
+		if err != nil {
+			return Schema{}, fmt.Errorf("reading schema file: %w", err)
+		}
+		// Use webrpc's parser for validation
+		parsed, err := schema.ParseSchemaJSON(data)
+		if err != nil {
+			return Schema{}, fmt.Errorf("parsing JSON schema: %w", err)
+		}
+		jsonStr, err := parsed.ToJSON()
+		if err != nil {
+			return Schema{}, fmt.Errorf("converting schema to JSON: %w", err)
+		}
+		jsonBytes = []byte(jsonStr)
+
+	default:
+		return Schema{}, fmt.Errorf("unsupported schema file extension %q (use .ridl or .json)", ext)
+	}
+
+	var s Schema
+	if err := json.Unmarshal(jsonBytes, &s); err != nil {
+		return Schema{}, fmt.Errorf("unmarshaling schema: %w", err)
+	}
+	return s, nil
+}
+
 func main() {
-	schemaFile := pflag.StringP("schema", "s", "", "Path to webrpc .gen.json schema file")
-	baseURL := pflag.StringP("url", "u", "http://localhost:8080", "Base URL of the webrpc server")
+	pflag.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: webrpci <schema-file> <host>")
+		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(os.Stderr, "Arguments:")
+		fmt.Fprintln(os.Stderr, "  schema-file  Path to a .ridl or .gen.json schema file")
+		fmt.Fprintln(os.Stderr, "  host         Base URL of the webrpc server")
+		fmt.Fprintln(os.Stderr, "")
+		fmt.Fprintln(os.Stderr, "Examples:")
+		fmt.Fprintln(os.Stderr, "  webrpci ./proto/api.ridl http://localhost:4424")
+		fmt.Fprintln(os.Stderr, "  webrpci ./proto/api.gen.json http://localhost:4424")
+		fmt.Fprintln(os.Stderr, "")
+		pflag.PrintDefaults()
+	}
 	pflag.Parse()
 
-	if *schemaFile == "" {
-		fmt.Fprintln(os.Stderr, "Usage: webrpci --schema <file.gen.json> --url <base-url>")
-		fmt.Fprintln(os.Stderr, "")
-		fmt.Fprintln(os.Stderr, "Example:")
-		fmt.Fprintln(os.Stderr, "  webrpci -s ./proto/api.gen.json -u http://localhost:4424")
+	args := pflag.Args()
+	if len(args) < 2 {
+		pflag.Usage()
 		os.Exit(1)
 	}
 
-	data, err := os.ReadFile(*schemaFile)
+	schemaFile := args[0]
+	baseURL := args[1]
+
+	schema, err := loadSchema(schemaFile)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error reading schema: %s\n", err)
-		os.Exit(1)
-	}
-
-	var schema Schema
-	if err := json.Unmarshal(data, &schema); err != nil {
-		fmt.Fprintf(os.Stderr, "Error parsing schema: %s\n", err)
+		fmt.Fprintf(os.Stderr, "Error: %s\n", err)
 		os.Exit(1)
 	}
 
 	fmt.Fprintf(os.Stderr, "Loading %s %s (%d services, %d types)\n",
 		schema.Name, schema.Version, len(schema.Services), len(schema.Types))
 
-	m := initialModel(schema, *baseURL)
+	m := initialModel(schema, baseURL)
 
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
